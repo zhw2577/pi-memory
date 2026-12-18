@@ -125,6 +125,9 @@ function findExecutable(name) {
 		path.join(HOME, ".local", "bin"),
 		path.join(HOME, ".bun", "bin"),
 		path.join(HOME, ".volta", "bin"),
+		// ChatGPT desktop app bundles the Codex CLI without putting it on PATH.
+		"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+		path.join(HOME, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin"),
 	];
 	for (const dir of candidates) {
 		if (!dir) continue;
