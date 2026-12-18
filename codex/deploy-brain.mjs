@@ -9,17 +9,16 @@
  *
  * Agents (add a new one by appending to AGENTS):
  *   agy    Antigravity  sync agy/dist contents into the plugin dir; render mcp_config.json for this machine
- *   codex  Codex        reinstall plugin THROUGH Codex, point [mcp_servers.agent_memory] at it, re-trust our own hook
+ *   codex  Codex        reinstall plugin THROUGH Codex, point [mcp_servers.agent_memory] at it, leave hook approval to the user
  *   pi     Pi           sync index.ts into the installed pi-memory package; check Pi uses the shared memory dir
  * Common steps: build, and staging the Satellite kit for SSH pull.
  *
  * Machine-local overrides live in the gitignored `.env` (see .env.example); nothing personal is hard-coded here.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseOnlyList, upsertCodexLocalConfig } from "./deploy-lib.mjs";
 
@@ -103,62 +102,8 @@ function requireBuilt(dir) {
 	if (!fs.existsSync(path.join(dir, "scripts", "memory-mcp.mjs"))) throw new Error(`${dir} is not built; run without --skip-build`);
 }
 
-async function codexSession() {
-	const server = spawn(bins.codex, ["app-server", "--stdio", "--enable", "hooks"], {
-		stdio: ["pipe", "pipe", "pipe"],
-		shell: process.platform === "win32",
-	});
-	const pending = new Map();
-	let id = 0;
-	createInterface({ input: server.stdout }).on("line", (line) => {
-		try {
-			const msg = JSON.parse(line);
-			pending.get(msg.id)?.(msg);
-		} catch {}
-	});
-	const rpc = (method, params) =>
-		new Promise((resolve, reject) => {
-			const key = ++id;
-			const timer = setTimeout(() => reject(new Error(`timeout: ${method}`)), 20_000);
-			pending.set(key, (msg) => {
-				clearTimeout(timer);
-				pending.delete(key);
-				msg.error ? reject(new Error(JSON.stringify(msg.error))) : resolve(msg.result);
-			});
-			server.stdin.write(`${JSON.stringify({ id: key, method, params })}\n`);
-		});
-	const listOurs = async () => {
-		const thread = (await rpc("thread/start", { cwd: HOME, ephemeral: true })).thread;
-		const listed = await rpc("hooks/list", { threadId: thread.id });
-		return (listed.data || []).flatMap((e) => e.hooks || []).filter((h) => h.pluginId === PLUGIN_ID);
-	};
-	try {
-		await rpc("initialize", { clientInfo: { name: "deploy-brain", version: "1" }, capabilities: { experimentalApi: true } });
-		server.stdin.write('{"method":"initialized"}\n');
-		return { rpc, listOurs, close: () => server.kill() };
-	} catch (err) {
-		server.kill();
-		throw err;
-	}
-}
-
-async function retrustOwnHook() {
-	const session = await codexSession();
-	try {
-		const ours = await session.listOurs();
-		if (ours.length !== 1) throw new Error(`expected exactly 1 ${PLUGIN_ID} hook, found ${ours.length}; not touching trust`);
-		const hook = ours[0];
-		// "replace" drops the stale trusted_content_hash recorded for the previous plugin contents.
-		await session.rpc("config/value/write", {
-			keyPath: `hooks.state."${hook.key}"`,
-			value: { enabled: true, trusted_hash: hook.currentHash },
-			mergeStrategy: "replace",
-		});
-		return (await session.listOurs())[0]?.trustStatus;
-	} finally {
-		session.close();
-	}
-}
+// Installing a plugin does not prove that its SessionStart hook ran.
+const hookCheck = `Open Codex CLI /hooks > SessionStart; review only ${PLUGIN_ID} and press t if approval is needed. Verify shared memory injection in a fresh session without tool calls.`;
 
 const AGENTS = [
 	{
@@ -190,7 +135,7 @@ const AGENTS = [
 		async integrate() {
 			requireBuilt(path.join(repoRoot, "codex", "dist"));
 			const cacheScript = path.join(codexHome, "plugins", "cache", "pi-memory-local", "codex-memory", "0.1.0", "scripts", "memory-mcp.mjs");
-			if (dryRun) return { status: "planned", note: `plugin add ${PLUGIN_ID}; point [mcp_servers.agent_memory] at ${cacheScript}; re-trust own SessionStart hook` };
+			if (dryRun) return { status: "planned", note: `plugin add ${PLUGIN_ID}; point [mcp_servers.agent_memory] at ${cacheScript}; ${hookCheck}` };
 			if (!binaryWorks(bins.codex)) throw new Error(`'${bins.codex}' CLI is not runnable; install Codex CLI or set CODEX_BIN`);
 			const cfg = path.join(codexHome, "config.toml");
 			if (fs.existsSync(cfg)) {
@@ -217,9 +162,7 @@ const AGENTS = [
 				fs.writeFileSync(cfg, upsert.toml, "utf8");
 				log("   config.toml: [mcp_servers.agent_memory] / [features] updated");
 			}
-			const trust = await retrustOwnHook();
-			if (trust !== "trusted") throw new Error(`hook trustStatus is '${trust}', expected 'trusted'`);
-			return { status: "integrated", note: `plugin reinstalled via Codex, MCP ${upsert.changed ? "updated" : "already correct"}, hook trusted` };
+			return { status: "needs-action", note: `Plugin installed via Codex, MCP ${upsert.changed ? "updated" : "already correct"}. ${hookCheck}` };
 		},
 	},
 	{

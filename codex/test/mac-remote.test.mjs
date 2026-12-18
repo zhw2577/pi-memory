@@ -178,6 +178,10 @@ test("setup-mac-hosts installs and cleanly uninstalls Antigravity, Codex, and Pi
 	);
 	assert.equal(installRes.status, 0, `stdout=${installRes.stdout}\nstderr=${installRes.stderr}`);
 
+	assert.match(installRes.stdout, /\/hooks.*fresh session/i);
+	assert.doesNotMatch(installRes.stdout, /auto-trusted/);
+	assert.doesNotMatch(fs.readFileSync(path.join(macDistDir, "setup-mac-hosts.mjs"), "utf8"), /config\/value\/write|trusted_hash|trusted_content_hash/);
+
 	// 1. Verify Antigravity plugin layout
 	const agyMcp = JSON.parse(
 		fs.readFileSync(path.join(fakeHome, ".gemini", "config", "plugins", "agent-memory", "mcp_config.json"), "utf8"),

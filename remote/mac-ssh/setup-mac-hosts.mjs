@@ -382,88 +382,18 @@ function removeManagedBlock(toml) {
 	return normalized.replace(re, "\n");
 }
 
-async function trustCodexHookIfAvailable(codexBin, marketplaceDir) {
+function registerCodexPlugin(codexBin, marketplaceDir) {
 	for (const args of [
 		["plugin", "marketplace", "add", marketplaceDir, "--json"],
 		["plugin", "add", "codex-memory@pi-memory-local", "--json"],
 	]) {
 		const res = spawnSync(codexBin, args, { encoding: "utf8", timeout: 15_000 });
 		if (res.error || res.status !== 0) {
-			return { registered: false, trusted: false, note: (res.stderr || res.error?.message || "").trim() };
+			return "Codex CLI registration failed; check the local marketplace before approval";
 		}
 	}
 
-	// Trust only codex-memory@pi-memory-local via Codex app-server config API.
-	return new Promise((resolve) => {
-		const server = spawn(codexBin, ["app-server", "--stdio", "--enable", "hooks"], {
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		let id = 0;
-		const pending = new Map();
-		let done = false;
-		const finish = (val) => {
-			if (done) return;
-			done = true;
-			for (const [, p] of pending) clearTimeout(p.timer);
-			pending.clear();
-			try {
-				server.kill("SIGTERM");
-			} catch {}
-			resolve(val);
-		};
-		const overall = setTimeout(() => finish({ registered: true, trusted: false, note: "app-server timeout" }), 12_000);
-		createInterface({ input: server.stdout }).on("line", (line) => {
-			try {
-				const msg = JSON.parse(line);
-				if (pending.has(msg.id)) {
-					const entry = pending.get(msg.id);
-					pending.delete(msg.id);
-					clearTimeout(entry.timer);
-					msg.error ? entry.reject(new Error(JSON.stringify(msg.error))) : entry.resolve(msg.result);
-				}
-			} catch {}
-		});
-		const rpc = (method, params) =>
-			new Promise((resRpc, rejRpc) => {
-				const key = ++id;
-				const timer = setTimeout(() => {
-					pending.delete(key);
-					rejRpc(new Error(`timeout: ${method}`));
-				}, 6_000);
-				pending.set(key, { resolve: resRpc, reject: rejRpc, timer });
-				server.stdin.write(`${JSON.stringify({ id: key, method, params })}\n`);
-			});
-
-		(async () => {
-			try {
-				await rpc("initialize", {
-					clientInfo: { name: "agent-memory-mac-setup", version: "0.2.0" },
-					capabilities: { experimentalApi: true },
-				});
-				server.stdin.write('{"method":"initialized"}\n');
-				const thread = (await rpc("thread/start", { cwd: HOME, ephemeral: true })).thread;
-				const hooks = await rpc("hooks/list", { threadId: thread.id });
-				const target = (hooks?.data || [])
-					.flatMap((e) => e.hooks || [])
-					.find((h) => h.pluginId === "codex-memory@pi-memory-local");
-				if (target?.key && target?.currentHash) {
-					await rpc("config/value/write", {
-						keyPath: `hooks.state."${target.key}"`,
-						value: { enabled: true, trusted_hash: target.currentHash },
-						mergeStrategy: "upsert",
-					});
-					clearTimeout(overall);
-					finish({ registered: true, trusted: true });
-					return;
-				}
-				clearTimeout(overall);
-				finish({ registered: true, trusted: false, note: "hook entry not found in hooks/list" });
-			} catch (err) {
-				clearTimeout(overall);
-				finish({ registered: true, trusted: false, note: err instanceof Error ? err.message : String(err) });
-			}
-		})();
-	});
+	return "plugin registered via Codex CLI";
 }
 
 async function runInstall(opts) {
@@ -701,23 +631,22 @@ async function runInstall(opts) {
 	if (fs.existsSync(receipt.codexConfigFile)) {
 		fs.copyFileSync(receipt.codexConfigFile, path.join(backupDir, "codex-config.toml.bak"));
 	}
-	// Materialize plugin cache directly first, then run codex CLI registration + hook trust if codex is installed.
-	fs.rmSync(receipt.codexCachePluginDir, { recursive: true, force: true });
-	fs.mkdirSync(path.dirname(receipt.codexCachePluginDir), { recursive: true });
-	fs.cpSync(codexPluginSrc, receipt.codexCachePluginDir, { recursive: true });
-
 	const codexBin = findExecutable("codex");
-	let codexTrust = { registered: false, trusted: false, note: "codex CLI not on PATH (config & cache pre-staged)" };
+	let registration = "Codex CLI not found; config and cache staged only";
 	if (codexBin) {
-		codexTrust = await trustCodexHookIfAvailable(codexBin, marketplaceDir);
+		registration = registerCodexPlugin(codexBin, marketplaceDir);
+	} else {
+		// Preserve offline staging for hosts without the CLI.
+		fs.rmSync(receipt.codexCachePluginDir, { recursive: true, force: true });
+		fs.mkdirSync(path.dirname(receipt.codexCachePluginDir), { recursive: true });
+		fs.cpSync(codexPluginSrc, receipt.codexCachePluginDir, { recursive: true });
 	}
 
 	const prevToml = fs.existsSync(receipt.codexConfigFile) ? fs.readFileSync(receipt.codexConfigFile, "utf8") : "";
 	const nextToml = upsertCodexConfigToml(prevToml, sshBin, opts.sshTarget, opts.remoteScriptsDir);
 	writeLfFile(receipt.codexConfigFile, nextToml);
-	console.log(
-		`      ✓ Updated ${receipt.codexConfigFile} (${codexTrust.trusted ? "SessionStart hook auto-trusted" : codexTrust.note || "plugin staged"})`,
-	);
+	console.log(`      Updated ${receipt.codexConfigFile} (${registration})`);
+	console.log("      After registration, open Codex CLI /hooks > SessionStart; review only codex-memory@pi-memory-local and press t if approval is needed. Verify shared memory injection in a fresh session without tool calls.");
 
 	// --- [4/4] Pi ---
 	console.log("[4/4] Configuring Pi (remote SSH extension + 7 native tools + startup context)...");
