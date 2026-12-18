@@ -57,7 +57,9 @@ Note on upstream Pi snapshot mode: `1e276a76` keeps `PI_MEMORY_SNAPSHOT=stable` 
 
 1. **Pi**: Sync `index.ts` to `~/.pi/agent/npm/node_modules/pi-memory/index.ts` so Pi shares `.memory-write.lock` and atomic replacement. Point `~/.pi/agent/memory` (or `PI_MEMORY_DIR`) to `~/.agent-memory`.
 2. **Codex**:
-   - Install/update `codex/dist` in `~/.codex/plugins/cache/pi-memory-local/codex-memory/0.1.0/` (or via `.agents/plugins/marketplace.json`) and trust its `SessionStart` hook.
+   - After building on the Brain, register the local marketplace once (`codex plugin marketplace add .` from the repo root), then run `codex plugin add codex-memory@pi-memory-local`. Satellites use the installer's SSH marketplace instead.
+   - On both hosts, review startup consent or run `/hooks` in the official Codex CLI. Open `SessionStart`, select `Loading shared memory` from `codex-memory@pi-memory-local`, inspect the command and press `t` **on that handler only** if approval is needed. Do not use Trust All. Installers never grant approval; `needs-action` requests manual verification, not necessarily a new approval.
+   - Open a fresh session in the actual client (a new Chat tab in Orca). Check for hook errors and ask it to report only the shared memory section headings it received at startup, without tools or memory contents. A successful install, `hooks/list` or MCP connection alone does not establish injection.
    - Register `[mcp_servers.agent_memory]` in `~/.codex/config.toml` pointing to `node <plugin>/scripts/memory-mcp.mjs --harness codex`. Keep `features.memories = false`.
 3. **Antigravity (`agy` CLI & Orca sessions hosted on the Memory Brain)**:
    - Copy `agy/dist/` as real files/directories into `~/.gemini/config/plugins/agent-memory/` (after `npm run build:codex` expands `__AGY_PLUGIN_ROOT__`).

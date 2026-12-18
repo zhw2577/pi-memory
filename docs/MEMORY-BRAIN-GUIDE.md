@@ -87,7 +87,9 @@ qmd embed
 
 1. **Antigravity（`agy` CLI & Orca 会话）**：将构建产物 `agy/dist/` 完整复制（注意使用实体目录拷贝，不要用失效链接）到 `~/.gemini/config/plugins/agent-memory/`。完成后用 `agy plugin list` 确认状态为 `enabled`。
 2. **Codex**：
-   - 将 `codex/dist/` 安装到 `~/.codex/plugins/cache/pi-memory-local/codex-memory/0.1.0/`（或通过 `.agents/plugins/marketplace.json` 安装）并信任其 `SessionStart` hook。
+   - 在主脑仓库根目录构建后，首次用 `codex plugin marketplace add .` 注册本地市场，再用 `codex plugin add codex-memory@pi-memory-local` 安装或更新。卫星端使用安装器生成的 SSH 市场，不要改用主脑插件。
+   - **主脑与卫星端都需要核验**：打开官方 `codex`，选择启动提示中的 `Review hooks` 或输入 `/hooks`，进入 `SessionStart`，选中来源为 `codex-memory@pi-memory-local` 的 `Loading shared memory`。核对命令与来源，只有该项为新建或变更且确认可信时才按 `t`；不要在事件列表按 `t` 批量信任。已信任则无需重复操作。
+   - 新开实际使用的 Codex 会话（Orca 用户新建 Chat Tab），确认无 Hook 错误，并询问「不要调用工具，仅根据启动上下文，报告是否收到共享记忆，只列通用区块标题，不输出正文」。确认出现实际记忆区块（例如 `SCRATCHPAD`、`MEMORY.md`）。`hooks/list`、MCP 可用或安装成功都不能证明已注入。
    - 在 `~/.codex/config.toml` 配置 `[mcp_servers.agent_memory]` 指向上述目录下的 `scripts/memory-mcp.mjs --harness codex`，并保持 `[features]` 中 `hooks = true`、`memories = false`。
 3. **Pi**：保持共享记忆目录可用（`AGENT_MEMORY_DIR` / `PI_MEMORY_DIR` 或目录联接），并将仓库根目录最新的 [index.ts](../index.ts) 同步到本机 `pi-memory` 扩展目录，使 Pi 复用相同的写锁与秘密校验。
 
@@ -159,7 +161,7 @@ bash remote/install-satellite.sh
 1. **`[0/4]` 自动探测主脑脚本路径**：通过 `ssh -T <memory-brain> node` 无引号 stdin 探测主脑上已部署的 `memory-mcp.mjs` 所在目录（无需硬编码任何用户名路径；也可用 `--remote-scripts-dir <path>` 或 `.env` 显式指定）。
 2. **`[1/4]` 安装前联调自检**：通过 `ssh -T` 实测远程快照抓取与 MCP `initialize` + `memory_status` 握手，确认主脑可写可用后才修改本机配置（离线预配置可加 `--skip-verify --remote-scripts-dir <path>`）。
 3. **`[2/4]` Antigravity & 卫星端本地 Orca 工作区**：安装 `~/.gemini/config/plugins/agent-memory/`（MCP 命令通过 `/usr/bin/ssh` 连回主脑；`SessionStart` 使用纯 POSIX `/bin/sh` 包装器 `session-start-ssh.sh`，GUI 应用启动不依赖 Homebrew PATH）。
-4. **`[3/4]` Codex**：备份并更新 `~/.codex/config.toml`（写入 `[mcp_servers.agent_memory]`、开启 `hooks = true`、关闭 `memories = false`），安装远程 `SessionStart` hook 插件并在本地 CLI 可用时自动写入信任。
+4. **`[3/4]` Codex**：备份并更新 `~/.codex/config.toml`（写入 `[mcp_servers.agent_memory]`、开启 `hooks = true`、关闭 `memories = false`），有 CLI 时通过官方命令注册 SSH 插件；无 CLI 时只预置配置和缓存，安装 CLI 后需重跑安装器。脚本不代授权，需按上文 `/hooks` 步骤核验，并新开会话确认注入。
 5. **`[4/4]` Pi**：安装 `~/.pi/agent/extensions/agent-memory-ssh.ts`（注册同名 7 个原生记忆工具，单会话复用持久 SSH MCP 通道，并在 `before_agent_start` 注入主脑快照）；若卫星端此前装过本地冲突包 `npm:pi-memory`，会自动备份并在 `~/.pi/agent/settings.json` 中移除。
 
 ---
@@ -221,7 +223,7 @@ bash remote/install-satellite.sh
   | agent | 检测依据 | 集成动作 |
   |---|---|---|
   | Antigravity（`agy`） | `agy` 命令或 `~/.gemini` | 把 `agy/dist` 的**内容**同步进插件目录（不会再出现嵌套 `dist/`），按本机路径重新生成 `mcp_config.json`，实测 `session-start` 并检查 `agy plugin list` |
-  | Codex | `codex` 命令或 `~/.codex` | 先备份 `config.toml`；**通过 Codex 自己的流程**重装插件；把 `[mcp_servers.agent_memory]`、`[features]` 对齐到已部署的脚本（幂等，已正确则不改）；**只对我们自己的 `SessionStart` 钩子重新信任** |
+  | Codex | `codex` 命令或 `~/.codex` | 先备份 `config.toml`；**通过 Codex 自己的流程**重装插件；把 `[mcp_servers.agent_memory]`、`[features]` 对齐到已部署的脚本（幂等，已正确则不改）；`needs-action` 表示请通过官方 `/hooks` 检查单项授权并用新会话验证，脚本不写信任状态 |
   | Pi | `pi` 命令或 `~/.pi/agent` | 若已装 `pi-memory` 包则同步 `index.ts`，并检查 Pi 的记忆目录是否就是共享目录；未装则提示先执行 `pi install npm:pi-memory`，不会擅自联网安装 |
 
   另外还会把卫星端安装包暂存到固定目录供 Mac 通过 SSH 拉取。以后新增 agent，只要在脚本的 `AGENTS` 列表里加一项（`detect` + `integrate`）。

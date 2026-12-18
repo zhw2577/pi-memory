@@ -105,6 +105,30 @@ test("Pi present without the pi-memory package: tells the user what to run, does
 	assert.match(res.stdout, /DONE \(some manual action needed\)/);
 });
 
+test("Codex installer leaves approval to /hooks and requests a fresh session check", () => {
+	const home = path.join(dirs.home, ".codex");
+	const scripts = path.join(home, "plugins/cache/pi-memory-local/codex-memory/0.1.0/scripts");
+	fs.mkdirSync(scripts, { recursive: true });
+	fs.writeFileSync(path.join(scripts, "memory-mcp.mjs"), "");
+	const state = '[hooks.state."codex-memory@pi-memory-local:hooks/hooks.json:session_start:0:0"]\nenabled = false\ntrusted_hash = "old"\ntrusted_content_hash = "original"';
+	fs.writeFileSync(path.join(home, "config.toml"), state + "\n");
+	env.CODEX_HOME = home;
+	env.CODEX_BIN = "fixture-codex";
+	env.PATH = root + path.delimiter + env.PATH;
+	env.CALLS = path.join(root, "calls");
+	const win = process.platform === "win32";
+	fs.writeFileSync(path.join(root, win ? "fixture-codex.cmd" : "fixture-codex"), win
+		? '@echo off\r\necho %*>>"%CALLS%"\r\nexit /b 0\r\n'
+		: '#!/bin/sh\necho "$*" >> "$CALLS"\n', { mode: 0o755 });
+	const res = deploy("--only", "codex", "--skip-kit");
+	const calls = fs.readFileSync(env.CALLS, "utf8");
+	assert.match(calls, /plugin add codex-memory@pi-memory-local/);
+	assert.doesNotMatch(calls, /app-server/);
+	assert.equal(res.status, 0, res.stdout + res.stderr);
+	assert.ok(fs.readFileSync(path.join(home, "config.toml"), "utf8").includes(state));
+	assert.match(res.stdout, /needs-action:.*\/hooks.*fresh session/i);
+});
+
 test("--only restricts the agents that are touched", () => {
 	mkAgent(".gemini");
 	mkAgent(".pi", "agent");
