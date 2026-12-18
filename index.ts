@@ -26,6 +26,7 @@
 import { type ExecFileOptions, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type Message, StringEnum, Type } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
@@ -122,6 +123,229 @@ export function readFileSafe(filePath: string): string | null {
 		return fs.readFileSync(filePath, "utf-8");
 	} catch {
 		return null;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Secret guard, atomic file replacement & cross-process write lock
+// ---------------------------------------------------------------------------
+
+const SUSPECTED_SECRET_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
+	{ kind: "private-key", pattern: /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/ },
+	{ kind: "github-token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+	{ kind: "openai-key", pattern: /\bsk-(?:proj-|live-|svcacct-)?[A-Za-z0-9_-]{32,}\b/ },
+	{ kind: "aws-access-key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+	{ kind: "slack-token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+	{ kind: "google-api-key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+];
+
+/** Best-effort check for high-confidence credential/key shapes before writing memory. */
+export function detectSuspectedSecrets(text: string): string[] {
+	if (!text) return [];
+	const matched: string[] = [];
+	for (const { kind, pattern } of SUSPECTED_SECRET_PATTERNS) {
+		if (pattern.test(text)) matched.push(kind);
+	}
+	return matched;
+}
+
+const SYNC_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+	Atomics.wait(SYNC_WAIT_ARRAY, 0, 0, ms);
+}
+
+/** Write via same-directory temp file + fsync + rename with Windows transient handle retry. */
+export function atomicWriteFileSync(filePath: string, content: string): void {
+	const dir = path.dirname(filePath);
+	const tmpPath = path.join(dir, `.tmp-${process.pid}-${randomUUID()}`);
+	const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(tmpPath, flags, 0o600);
+		fs.writeFileSync(fd, content, "utf-8");
+		fs.fsyncSync(fd);
+		fs.closeSync(fd);
+		fd = undefined;
+
+		let lastErr: unknown;
+		for (let attempt = 0; attempt < 20; attempt++) {
+			try {
+				fs.renameSync(tmpPath, filePath);
+				return;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
+				if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
+					lastErr = err;
+					sleepSync(10 + attempt * 2);
+					continue;
+				}
+				throw err;
+			}
+		}
+		throw lastErr;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				/* ignore */
+			}
+		}
+		try {
+			if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+interface WriteLockMetadata {
+	pid?: number;
+	host?: string;
+	token?: string;
+	createdAt?: number;
+}
+
+function parseLockMetadata(raw: string | null): WriteLockMetadata | null {
+	if (!raw) return null;
+	try {
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === "object" ? (parsed as WriteLockMetadata) : null;
+	} catch {
+		return null;
+	}
+}
+
+function isLocalProcessAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException)?.code === "EPERM";
+	}
+}
+
+function releaseLockIfOwned(lockPath: string, myToken: string): void {
+	try {
+		const meta = parseLockMetadata(readFileSafe(lockPath));
+		if (meta?.token === myToken) {
+			fs.unlinkSync(lockPath);
+		}
+	} catch {
+		/* already removed or inaccessible */
+	}
+}
+
+function tryReapStaleLock(lockPath: string, reapPath: string, staleMs: number): void {
+	let stat1: fs.Stats;
+	try {
+		stat1 = fs.statSync(lockPath);
+	} catch {
+		return;
+	}
+	const ageMs = Date.now() - stat1.mtimeMs;
+	const meta1 = parseLockMetadata(readFileSafe(lockPath));
+	const deadOwner =
+		ageMs > 1_000 &&
+		meta1?.host === os.hostname() &&
+		typeof meta1.pid === "number" &&
+		!isLocalProcessAlive(meta1.pid);
+	if (ageMs <= staleMs && !deadOwner) return;
+
+	// Best-effort cleanup of orphaned reaper sentinel older than 10s
+	try {
+		const rStat = fs.statSync(reapPath);
+		if (Date.now() - rStat.mtimeMs > 10_000) fs.unlinkSync(reapPath);
+	} catch {
+		/* no reaper sentinel */
+	}
+
+	let reapFd: number;
+	try {
+		reapFd = fs.openSync(reapPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+	} catch {
+		return; // Another process is already reaping
+	}
+	try {
+		fs.closeSync(reapFd);
+		const stat2 = fs.statSync(lockPath);
+		const meta2 = parseLockMetadata(readFileSafe(lockPath));
+		const sameLock = meta1?.token ? meta2?.token === meta1.token : stat2.mtimeMs === stat1.mtimeMs;
+		if (sameLock) {
+			fs.unlinkSync(lockPath);
+		}
+	} catch {
+		/* lock disappeared before reap completed */
+	} finally {
+		try {
+			fs.unlinkSync(reapPath);
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+/**
+ * Execute a pure synchronous read-modify-write section under a cross-process
+ * lock file in MEMORY_DIR. Async waiting keeps the event loop responsive while
+ * the synchronous body guarantees bounded lock hold times without deadlocks.
+ */
+export async function withMemoryWriteLock<T>(
+	fn: () => T,
+	options: { timeoutMs?: number; staleMs?: number } = {},
+): Promise<T> {
+	ensureDirs();
+	const timeoutMs = options.timeoutMs ?? 10_000;
+	const staleMs = options.staleMs ?? 30_000;
+	const lockPath = path.join(MEMORY_DIR, ".memory-write.lock");
+	const reapPath = path.join(MEMORY_DIR, ".memory-write.lock.reap");
+	const myToken = randomUUID();
+	const payload = JSON.stringify({
+		pid: process.pid,
+		host: os.hostname(),
+		token: myToken,
+		createdAt: Date.now(),
+	});
+	const deadline = Date.now() + timeoutMs;
+
+	while (true) {
+		let fd: number | undefined;
+		try {
+			fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+			fs.writeFileSync(fd, payload, "utf-8");
+			fs.fsyncSync(fd);
+			fs.closeSync(fd);
+			fd = undefined;
+			break;
+		} catch (err) {
+			if (fd !== undefined) {
+				try {
+					fs.closeSync(fd);
+				} catch {
+					/* ignore */
+				}
+			}
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") {
+				throw err;
+			}
+			if (code === "EEXIST") {
+				tryReapStaleLock(lockPath, reapPath, staleMs);
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out acquiring memory write lock (${lockPath}) after ${timeoutMs}ms`);
+			}
+			const delayMs = 15 + Math.floor(Math.random() * 45);
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		}
+	}
+
+	try {
+		return fn();
+	} finally {
+		releaseLockIfOwned(lockPath, myToken);
 	}
 }
 
@@ -796,12 +1020,22 @@ function readRecoveryRecord(recoveryId: string): { record: RecoveryRecord; fileP
 // Context builder
 // ---------------------------------------------------------------------------
 
-export function buildMemoryContext(searchResults?: string): string {
-	ensureDirs();
+export function buildMemoryContext(searchResults?: string, options: { readOnly?: boolean } = {}): string {
+	if (!options.readOnly) ensureDirs();
+	const readContextFile = options.readOnly
+		? (filePath: string): string | null => {
+				try {
+					return fs.readFileSync(filePath, "utf-8");
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+					throw error;
+				}
+			}
+		: readFileSafe;
 	// Priority order: scratchpad > today's daily > search results > MEMORY.md > yesterday's daily
 	const sections: string[] = [];
 
-	const scratchpad = readFileSafe(SCRATCHPAD_FILE);
+	const scratchpad = readContextFile(SCRATCHPAD_FILE);
 	if (scratchpad?.trim()) {
 		const openItems = parseScratchpad(scratchpad).filter((i) => !i.done);
 		if (openItems.length > 0) {
@@ -820,7 +1054,7 @@ export function buildMemoryContext(searchResults?: string): string {
 	const today = todayStr();
 	const yesterday = yesterdayStr();
 
-	const todayContent = readFileSafe(dailyPath(today));
+	const todayContent = readContextFile(dailyPath(today));
 	if (todayContent?.trim()) {
 		const section = formatContextSection(
 			`## Daily log: ${today} (today)`,
@@ -843,7 +1077,7 @@ export function buildMemoryContext(searchResults?: string): string {
 		if (section) sections.push(section);
 	}
 
-	const longTerm = readFileSafe(MEMORY_FILE);
+	const longTerm = readContextFile(MEMORY_FILE);
 	if (longTerm?.trim()) {
 		const section = formatContextSection(
 			"## MEMORY.md (long-term)",
@@ -855,7 +1089,7 @@ export function buildMemoryContext(searchResults?: string): string {
 		if (section) sections.push(section);
 	}
 
-	const yesterdayContent = readFileSafe(dailyPath(yesterday));
+	const yesterdayContent = readContextFile(dailyPath(yesterday));
 	if (yesterdayContent?.trim()) {
 		const section = formatContextSection(
 			`## Daily log: ${yesterday} (yesterday)`,
@@ -965,6 +1199,11 @@ const execFileWithQmdOptions: ExecFileFn = ((
 }) as ExecFileFn;
 
 let execFileFn: ExecFileFn = execFileWithQmdOptions;
+
+/** Let another host supply process execution without loading Pi's runtime. */
+export function setMemoryQmdExecutor(executor: ExecFileFn | null) {
+	execFileFn = executor ?? execFileWithQmdOptions;
+}
 
 let qmdAvailable = false;
 let qmdAvailabilityCheckedAt = 0;
@@ -1157,6 +1396,18 @@ const QMD_EMBED_TIMEOUT_MS = 10 * 60 * 1000;
 let embedInFlight = false;
 let embedPending = false;
 
+/** Optional host handoff for runtimes whose tool process is short-lived. */
+export interface MemoryBackgroundHost {
+	scheduleUpdate(): void;
+	ensureEmbed(): boolean;
+}
+
+let memoryBackgroundHost: MemoryBackgroundHost | null = null;
+
+export function setMemoryBackgroundHost(host: MemoryBackgroundHost | null) {
+	memoryBackgroundHost = host;
+}
+
 /**
  * Ensure a background `qmd embed` is running so semantic/deep search stays
  * usable without the user ever running it manually. Returns true if an embed
@@ -1170,6 +1421,7 @@ let embedPending = false;
 export function ensureQmdEmbed(): boolean {
 	if (getQmdUpdateMode() !== "background") return false;
 	if (!qmdAvailable) return false;
+	if (memoryBackgroundHost) return memoryBackgroundHost.ensureEmbed();
 	if (embedInFlight) {
 		embedPending = true;
 		return true;
@@ -1197,6 +1449,10 @@ export function _clearEmbedInFlight() {
 export function scheduleQmdUpdate() {
 	if (getQmdUpdateMode() !== "background") return;
 	if (!qmdAvailable) return;
+	if (memoryBackgroundHost) {
+		memoryBackgroundHost.scheduleUpdate();
+		return;
+	}
 	if (updateTimer) clearTimeout(updateTimer);
 	updateTimer = setTimeout(() => {
 		updateTimer = null;
@@ -1548,9 +1804,11 @@ export default function (pi: ExtensionAPI) {
 					const ts = nowTimestamp();
 					const entry = formatExitSummaryEntry(summary, reason, sid, ts);
 					const filePath = dailyPath(todayStr());
-					const existing = readFileSafe(filePath) ?? "";
-					const separator = existing.trim() ? "\n\n" : "";
-					fs.writeFileSync(filePath, existing + separator + entry, "utf-8");
+					await withMemoryWriteLock(() => {
+						const existing = readFileSafe(filePath) ?? "";
+						const separator = existing.trim() ? "\n\n" : "";
+						atomicWriteFileSync(filePath, existing + separator + entry);
+					});
 					await ensureQmdAvailableForUpdate();
 					await runQmdUpdateNow();
 				}
@@ -1639,27 +1897,6 @@ export default function (pi: ExtensionAPI) {
 		ensureDirs();
 		const sid = shortSessionId(ctx.sessionManager.getSessionId());
 		const ts = nowTimestamp();
-		const parts: string[] = [];
-
-		// Capture open scratchpad items
-		const scratchpad = readFileSafe(SCRATCHPAD_FILE);
-		if (scratchpad?.trim()) {
-			const openItems = parseScratchpad(scratchpad).filter((i) => !i.done);
-			if (openItems.length > 0) {
-				parts.push("**Open scratchpad items:**");
-				for (const item of openItems) {
-					parts.push(`- [ ] ${item.text}`);
-				}
-			}
-		}
-
-		// Capture last few lines from today's daily log
-		const todayContent = readFileSafe(dailyPath(todayStr()));
-		if (todayContent?.trim()) {
-			const lines = todayContent.trim().split("\n");
-			const tail = lines.slice(-15).join("\n");
-			parts.push(`**Recent daily log context:**\n${tail}`);
-		}
 
 		// Intentional cache boundary: compaction drops tool history, so the
 		// snapshot must catch up to disk on every compaction — even when no
@@ -1667,14 +1904,39 @@ export default function (pi: ExtensionAPI) {
 		// completed scratchpad item that no longer appears in the snapshot
 		// source files) would keep being injected.
 		try {
-			if (parts.length === 0) return;
+			const wrote = await withMemoryWriteLock(() => {
+				const parts: string[] = [];
 
-			const handoff = [`<!-- HANDOFF ${ts} [${sid}] -->`, "## Session Handoff", ...parts].join("\n");
+				// Capture open scratchpad items
+				const scratchpad = readFileSafe(SCRATCHPAD_FILE);
+				if (scratchpad?.trim()) {
+					const openItems = parseScratchpad(scratchpad).filter((i) => !i.done);
+					if (openItems.length > 0) {
+						parts.push("**Open scratchpad items:**");
+						for (const item of openItems) {
+							parts.push(`- [ ] ${item.text}`);
+						}
+					}
+				}
 
-			const filePath = dailyPath(todayStr());
-			const existing = readFileSafe(filePath) ?? "";
-			const separator = existing.trim() ? "\n\n" : "";
-			fs.writeFileSync(filePath, existing + separator + handoff, "utf-8");
+				// Capture last few lines from today's daily log
+				const filePath = dailyPath(todayStr());
+				const todayContent = readFileSafe(filePath);
+				if (todayContent?.trim()) {
+					const lines = todayContent.trim().split("\n");
+					const tail = lines.slice(-15).join("\n");
+					parts.push(`**Recent daily log context:**\n${tail}`);
+				}
+
+				if (parts.length === 0) return false;
+
+				const handoff = [`<!-- HANDOFF ${ts} [${sid}] -->`, "## Session Handoff", ...parts].join("\n");
+				const existing = todayContent ?? "";
+				const separator = existing.trim() ? "\n\n" : "";
+				atomicWriteFileSync(filePath, existing + separator + handoff);
+				return true;
+			});
+			if (!wrote) return;
 			await ensureQmdAvailableForUpdate();
 			scheduleQmdUpdate();
 		} finally {
@@ -1682,6 +1944,11 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	registerMemoryTools(pi);
+}
+
+/** Register the original operations without starting Pi lifecycle handlers. */
+export function registerMemoryTools(pi: Pick<ExtensionAPI, "registerTool">) {
 	// --- memory_write tool ---
 	pi.registerTool({
 		name: "memory_write",
@@ -1705,26 +1972,41 @@ export default function (pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			ensureDirs();
 			const { target, content, mode } = params;
+			const secretKinds = detectSuspectedSecrets(content);
+			if (secretKinds.length > 0) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Error: Refusing to save memory containing a suspected secret (${secretKinds.join(", ")}).`,
+						},
+					],
+					isError: true,
+					details: { rejectedSecretKinds: secretKinds },
+				};
+			}
+			ensureDirs();
 			const sid = shortSessionId(ctx.sessionManager.getSessionId());
 			const ts = nowTimestamp();
 
 			if (target === "daily") {
-				const filePath = dailyPath(todayStr());
-				const existing = readFileSafe(filePath) ?? "";
-				const existingPreview = buildPreview(existing, {
-					maxLines: RESPONSE_PREVIEW_MAX_LINES,
-					maxChars: RESPONSE_PREVIEW_MAX_CHARS,
-					mode: "end",
+				const { filePath, existingPreview, existingSnippet } = await withMemoryWriteLock(() => {
+					const fp = dailyPath(todayStr());
+					const existing = readFileSafe(fp) ?? "";
+					const preview = buildPreview(existing, {
+						maxLines: RESPONSE_PREVIEW_MAX_LINES,
+						maxChars: RESPONSE_PREVIEW_MAX_CHARS,
+						mode: "end",
+					});
+					const snippet = preview.preview
+						? `\n\n${formatPreviewBlock("Existing daily log preview", existing, "end")}`
+						: "\n\nDaily log was empty.";
+					const separator = existing.trim() ? "\n\n" : "";
+					const stamped = `<!-- ${ts} [${sid}] -->\n${content}`;
+					atomicWriteFileSync(fp, existing + separator + stamped);
+					return { filePath: fp, existingPreview: preview, existingSnippet: snippet };
 				});
-				const existingSnippet = existingPreview.preview
-					? `\n\n${formatPreviewBlock("Existing daily log preview", existing, "end")}`
-					: "\n\nDaily log was empty.";
-
-				const separator = existing.trim() ? "\n\n" : "";
-				const stamped = `<!-- ${ts} [${sid}] -->\n${content}`;
-				fs.writeFileSync(filePath, existing + separator + stamped, "utf-8");
 				await ensureQmdAvailableForUpdate();
 				scheduleQmdUpdate();
 				return {
@@ -1747,53 +2029,45 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// long_term
-			const existing = readFileSafe(MEMORY_FILE) ?? "";
-			const existingPreview = buildPreview(existing, {
-				maxLines: RESPONSE_PREVIEW_MAX_LINES,
-				maxChars: RESPONSE_PREVIEW_MAX_CHARS,
-				mode: "middle",
+			const writeMode = mode === "overwrite" ? "overwrite" : "append";
+			const { existingPreview, existingSnippet } = await withMemoryWriteLock(() => {
+				const existing = readFileSafe(MEMORY_FILE) ?? "";
+				const preview = buildPreview(existing, {
+					maxLines: RESPONSE_PREVIEW_MAX_LINES,
+					maxChars: RESPONSE_PREVIEW_MAX_CHARS,
+					mode: "middle",
+				});
+				const snippet = preview.preview
+					? `\n\n${formatPreviewBlock("Existing MEMORY.md preview", existing, "middle")}`
+					: "\n\nMEMORY.md was empty.";
+				// Long-term writes change the ambient "background context" the model
+				// should always see. Mark snapshot dirty so the next turn refreshes.
+				// Daily writes are high-frequency and already echoed via tool-call
+				// args — they are intentionally NOT marked dirty.
+				snapshotDirty = true;
+				if (writeMode === "overwrite") {
+					const stamped = `<!-- last updated: ${ts} [${sid}] -->\n${content}`;
+					atomicWriteFileSync(MEMORY_FILE, stamped);
+				} else {
+					const separator = existing.trim() ? "\n\n" : "";
+					const stamped = `<!-- ${ts} [${sid}] -->\n${content}`;
+					atomicWriteFileSync(MEMORY_FILE, existing + separator + stamped);
+				}
+				return { existingPreview: preview, existingSnippet: snippet };
 			});
-			const existingSnippet = existingPreview.preview
-				? `\n\n${formatPreviewBlock("Existing MEMORY.md preview", existing, "middle")}`
-				: "\n\nMEMORY.md was empty.";
-
-			// Long-term writes change the ambient "background context" the model
-			// should always see. Mark snapshot dirty so the next turn refreshes.
-			// Daily writes are high-frequency and already echoed via tool-call
-			// args — they are intentionally NOT marked dirty.
-			snapshotDirty = true;
-
-			if (mode === "overwrite") {
-				const stamped = `<!-- last updated: ${ts} [${sid}] -->\n${content}`;
-				fs.writeFileSync(MEMORY_FILE, stamped, "utf-8");
-				await ensureQmdAvailableForUpdate();
-				scheduleQmdUpdate();
-				return {
-					content: [{ type: "text", text: `Overwrote MEMORY.md${existingSnippet}` }],
-					details: {
-						path: MEMORY_FILE,
-						target,
-						mode: "overwrite",
-						sessionId: sid,
-						timestamp: ts,
-						qmdUpdateMode: getQmdUpdateMode(),
-						existingPreview,
-					},
-				};
-			}
-
-			// append (default)
-			const separator = existing.trim() ? "\n\n" : "";
-			const stamped = `<!-- ${ts} [${sid}] -->\n${content}`;
-			fs.writeFileSync(MEMORY_FILE, existing + separator + stamped, "utf-8");
 			await ensureQmdAvailableForUpdate();
 			scheduleQmdUpdate();
 			return {
-				content: [{ type: "text", text: `Appended to MEMORY.md${existingSnippet}` }],
+				content: [
+					{
+						type: "text",
+						text: `${writeMode === "overwrite" ? "Overwrote" : "Appended to"} MEMORY.md${existingSnippet}`,
+					},
+				],
 				details: {
 					path: MEMORY_FILE,
 					target,
-					mode: "append",
+					mode: writeMode,
 					sessionId: sid,
 					timestamp: ts,
 					qmdUpdateMode: getQmdUpdateMode(),
@@ -1826,15 +2100,12 @@ export default function (pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			ensureDirs();
 			const { action, text } = params;
-			const sid = shortSessionId(ctx.sessionManager.getSessionId());
-			const ts = nowTimestamp();
-
-			const existing = readFileSafe(SCRATCHPAD_FILE) ?? "";
-			const items = parseScratchpad(existing);
 
 			if (action === "list") {
+				ensureDirs();
+				const existing = readFileSafe(SCRATCHPAD_FILE) ?? "";
+				const items = parseScratchpad(existing);
 				if (items.length === 0) {
 					return {
 						content: [{ type: "text", text: "Scratchpad is empty." }],
@@ -1862,20 +2133,41 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			const sid = shortSessionId(ctx.sessionManager.getSessionId());
+			const ts = nowTimestamp();
+
 			if (action === "add") {
 				if (!text) {
 					return {
 						content: [{ type: "text", text: "Error: 'text' is required for add." }],
+						isError: true,
 						details: {},
 					};
 				}
-				const serialized = scratchpadAdd(existing, text, `<!-- ${ts} [${sid}] -->`);
-				const preview = buildPreview(serialized, {
-					maxLines: RESPONSE_PREVIEW_MAX_LINES,
-					maxChars: RESPONSE_PREVIEW_MAX_CHARS,
-					mode: "start",
+				const secretKinds = detectSuspectedSecrets(text);
+				if (secretKinds.length > 0) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error: Refusing to save scratchpad item containing a suspected secret (${secretKinds.join(", ")}).`,
+							},
+						],
+						isError: true,
+						details: { rejectedSecretKinds: secretKinds },
+					};
+				}
+				const { serialized, preview } = await withMemoryWriteLock(() => {
+					const existing = readFileSafe(SCRATCHPAD_FILE) ?? "";
+					const next = scratchpadAdd(existing, text, `<!-- ${ts} [${sid}] -->`);
+					const prev = buildPreview(next, {
+						maxLines: RESPONSE_PREVIEW_MAX_LINES,
+						maxChars: RESPONSE_PREVIEW_MAX_CHARS,
+						mode: "start",
+					});
+					atomicWriteFileSync(SCRATCHPAD_FILE, next);
+					return { serialized: next, preview: prev };
 				});
-				fs.writeFileSync(SCRATCHPAD_FILE, serialized, "utf-8");
 				await ensureQmdAvailableForUpdate();
 				scheduleQmdUpdate();
 				return {
@@ -1904,12 +2196,25 @@ export default function (pi: ExtensionAPI) {
 								text: `Error: 'text' is required for ${action}.`,
 							},
 						],
+						isError: true,
 						details: {},
 					};
 				}
 				const targetDone = action === "done";
-				const toggled = scratchpadToggle(existing, text, targetDone);
-				if (!toggled.matched) {
+				const outcome = await withMemoryWriteLock(() => {
+					const existing = readFileSafe(SCRATCHPAD_FILE) ?? "";
+					const toggled = scratchpadToggle(existing, text, targetDone);
+					if (!toggled.matched) return { matched: false as const };
+					const serialized = toggled.content;
+					const preview = buildPreview(serialized, {
+						maxLines: RESPONSE_PREVIEW_MAX_LINES,
+						maxChars: RESPONSE_PREVIEW_MAX_CHARS,
+						mode: "start",
+					});
+					atomicWriteFileSync(SCRATCHPAD_FILE, serialized);
+					return { matched: true as const, serialized, preview };
+				});
+				if (!outcome.matched) {
 					return {
 						content: [
 							{
@@ -1920,20 +2225,13 @@ export default function (pi: ExtensionAPI) {
 						details: {},
 					};
 				}
-				const serialized = toggled.content;
-				const preview = buildPreview(serialized, {
-					maxLines: RESPONSE_PREVIEW_MAX_LINES,
-					maxChars: RESPONSE_PREVIEW_MAX_CHARS,
-					mode: "start",
-				});
-				fs.writeFileSync(SCRATCHPAD_FILE, serialized, "utf-8");
 				await ensureQmdAvailableForUpdate();
 				scheduleQmdUpdate();
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Updated.\n\n${formatPreviewBlock("Scratchpad preview", serialized, "start")}`,
+							text: `Updated.\n\n${formatPreviewBlock("Scratchpad preview", outcome.serialized, "start")}`,
 						},
 					],
 					details: {
@@ -1941,21 +2239,23 @@ export default function (pi: ExtensionAPI) {
 						sessionId: sid,
 						timestamp: ts,
 						qmdUpdateMode: getQmdUpdateMode(),
-						preview,
+						preview: outcome.preview,
 					},
 				};
 			}
 
 			if (action === "clear_done") {
-				const cleared = scratchpadClearDone(existing);
-				const removed = cleared.removed;
-				const serialized = cleared.content;
-				const preview = buildPreview(serialized, {
-					maxLines: RESPONSE_PREVIEW_MAX_LINES,
-					maxChars: RESPONSE_PREVIEW_MAX_CHARS,
-					mode: "start",
+				const { removed, serialized, preview } = await withMemoryWriteLock(() => {
+					const existing = readFileSafe(SCRATCHPAD_FILE) ?? "";
+					const cleared = scratchpadClearDone(existing);
+					const prev = buildPreview(cleared.content, {
+						maxLines: RESPONSE_PREVIEW_MAX_LINES,
+						maxChars: RESPONSE_PREVIEW_MAX_CHARS,
+						mode: "start",
+					});
+					atomicWriteFileSync(SCRATCHPAD_FILE, cleared.content);
+					return { removed: cleared.removed, serialized: cleared.content, preview: prev };
 				});
-				fs.writeFileSync(SCRATCHPAD_FILE, serialized, "utf-8");
 				await ensureQmdAvailableForUpdate();
 				scheduleQmdUpdate();
 				return {
@@ -1976,6 +2276,7 @@ export default function (pi: ExtensionAPI) {
 
 			return {
 				content: [{ type: "text", text: `Unknown action: ${action}` }],
+				isError: true,
 				details: {},
 			};
 		},
@@ -2145,26 +2446,35 @@ export default function (pi: ExtensionAPI) {
 				filePath = MEMORY_FILE;
 			}
 
-			const existing = readFileSafe(filePath);
-			if (!existing?.trim()) {
+			const outcome = await withMemoryWriteLock(() => {
+				const existing = readFileSafe(filePath);
+				if (!existing?.trim()) {
+					return { status: "empty" as const };
+				}
+				const result = forgetBlocks(existing, params.match);
+				if (result.removed.length === 0) {
+					return { status: "none" as const };
+				}
+				// Persist the complete recovery payload before mutating the source file.
+				// If either write fails, we never report a successful unrecoverable deletion.
+				const recovery = writeRecoveryRecord(target, recoveryDate, result.removed);
+				atomicWriteFileSync(filePath, result.content);
+				return { status: "removed" as const, removed: result.removed, recovery };
+			});
+
+			if (outcome.status === "empty") {
 				return {
 					content: [{ type: "text", text: `Nothing stored in ${filePath} — nothing to forget.` }],
 					details: { path: filePath, removed: 0 },
 				};
 			}
-
-			const result = forgetBlocks(existing, params.match);
-			if (result.removed.length === 0) {
+			if (outcome.status === "none") {
 				return {
 					content: [{ type: "text", text: `No entries matching "${params.match}" in ${filePath}.` }],
 					details: { path: filePath, removed: 0 },
 				};
 			}
 
-			// Persist the complete recovery payload before mutating the source file.
-			// If either write fails, we never report a successful unrecoverable deletion.
-			const recovery = writeRecoveryRecord(target, recoveryDate, result.removed);
-			fs.writeFileSync(filePath, result.content, "utf-8");
 			// Forget is a privacy-sensitive mutation. Refresh the snapshot immediately
 			// so deleted content disappears from authoritative context without being
 			// copied into persisted correction messages. This intentionally spends one
@@ -2173,7 +2483,7 @@ export default function (pi: ExtensionAPI) {
 			await ensureQmdAvailableForUpdate();
 			scheduleQmdUpdate();
 
-			const removedPreview = buildPreview(result.removed.join("\n\n"), {
+			const removedPreview = buildPreview(outcome.removed.join("\n\n"), {
 				maxLines: RESPONSE_PREVIEW_MAX_LINES,
 				maxChars: RESPONSE_PREVIEW_MAX_CHARS,
 				mode: "start",
@@ -2183,8 +2493,8 @@ export default function (pi: ExtensionAPI) {
 					{
 						type: "text",
 						text:
-							`Removed ${result.removed.length} entr${result.removed.length === 1 ? "y" : "ies"} from ${filePath}. ` +
-							`Recovery ID: ${recovery.id}. To undo this deletion, call memory_restore with that ID.\n\n` +
+							`Removed ${outcome.removed.length} entr${outcome.removed.length === 1 ? "y" : "ies"} from ${filePath}. ` +
+							`Recovery ID: ${outcome.recovery.id}. To undo this deletion, call memory_restore with that ID.\n\n` +
 							"Removed content preview:\n\n" +
 							removedPreview.preview,
 					},
@@ -2192,9 +2502,9 @@ export default function (pi: ExtensionAPI) {
 				details: {
 					path: filePath,
 					target,
-					removed: result.removed.length,
-					recoveryId: recovery.id,
-					recoveryPath: recoveryPath(recovery.id),
+					removed: outcome.removed.length,
+					recoveryId: outcome.recovery.id,
+					recoveryPath: recoveryPath(outcome.recovery.id),
 					removedPreview,
 				},
 			};
@@ -2214,29 +2524,45 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			ensureDirs();
-			const loaded = readRecoveryRecord(params.recoveryId);
-			if (!loaded) {
+			const outcome = await withMemoryWriteLock(() => {
+				const loaded = readRecoveryRecord(params.recoveryId);
+				if (!loaded) return { status: "missing" as const };
+				const { record, filePath: recordPath } = loaded;
+				if (record.restoredAt) {
+					return { status: "already_restored" as const, record };
+				}
+				const targetPath = record.target === "daily" ? dailyPath(record.date as string) : MEMORY_FILE;
+				const existing = readFileSafe(targetPath) ?? "";
+				const missingEntries = record.removedContent.filter((entry) => !existing.includes(entry));
+				if (missingEntries.length > 0) {
+					const separator = existing.trim() ? "\n\n" : "";
+					atomicWriteFileSync(targetPath, `${existing}${separator}${missingEntries.join("\n\n")}\n`);
+				}
+				record.restoredAt = new Date().toISOString();
+				atomicWriteFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+				return { status: "restored" as const, record, targetPath, restoredCount: missingEntries.length };
+			});
+
+			if (outcome.status === "missing") {
 				return {
 					content: [{ type: "text", text: `No valid recovery record found for ID ${params.recoveryId}.` }],
 					isError: true,
 					details: { recoveryId: params.recoveryId },
 				};
 			}
-
-			const { record, filePath: recordPath } = loaded;
-			if (record.restoredAt) {
+			if (outcome.status === "already_restored") {
 				return {
-					content: [{ type: "text", text: `Recovery ${record.id} was already restored at ${record.restoredAt}.` }],
-					details: { recoveryId: record.id, restoredAt: record.restoredAt },
+					content: [
+						{
+							type: "text",
+							text: `Recovery ${outcome.record.id} was already restored at ${outcome.record.restoredAt}.`,
+						},
+					],
+					details: { recoveryId: outcome.record.id, restoredAt: outcome.record.restoredAt },
 				};
 			}
 
-			const targetPath = record.target === "daily" ? dailyPath(record.date as string) : MEMORY_FILE;
-			const existing = readFileSafe(targetPath) ?? "";
-			const missingEntries = record.removedContent.filter((entry) => !existing.includes(entry));
-			if (missingEntries.length > 0) {
-				const separator = existing.trim() ? "\n\n" : "";
-				fs.writeFileSync(targetPath, `${existing}${separator}${missingEntries.join("\n\n")}\n`, "utf-8");
+			if (outcome.restoredCount > 0) {
 				// Restore changes which durable facts are authoritative, so refresh the
 				// snapshot instead of persisting restored content in a correction message.
 				refreshMemorySnapshot("memory_restore");
@@ -2244,23 +2570,21 @@ export default function (pi: ExtensionAPI) {
 				scheduleQmdUpdate();
 			}
 
-			record.restoredAt = new Date().toISOString();
-			fs.writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, "utf-8");
 			return {
 				content: [
 					{
 						type: "text",
 						text:
-							missingEntries.length > 0
-								? `Restored ${missingEntries.length} entr${missingEntries.length === 1 ? "y" : "ies"} to ${targetPath}.`
-								: `Recovery ${record.id} was already present in ${targetPath}; marked as restored.`,
+							outcome.restoredCount > 0
+								? `Restored ${outcome.restoredCount} entr${outcome.restoredCount === 1 ? "y" : "ies"} to ${outcome.targetPath}.`
+								: `Recovery ${outcome.record.id} was already present in ${outcome.targetPath}; marked as restored.`,
 					},
 				],
 				details: {
-					recoveryId: record.id,
-					target: record.target,
-					path: targetPath,
-					restored: missingEntries.length,
+					recoveryId: outcome.record.id,
+					target: outcome.record.target,
+					path: outcome.targetPath,
+					restored: outcome.restoredCount,
 				},
 			};
 		},

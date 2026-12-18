@@ -3,3 +3,10 @@ node_modules/
 *.d.ts
 *.map
 .codegraph
+codex/dist/
+agy/dist/
+remote/*/dist/
+__pycache__/
+.env
+.env.*
+!.env.example

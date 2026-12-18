@@ -1,5 +1,7 @@
 # pi-memory
 
+This fork unifies **Pi**, **Codex**, and **Antigravity** across a central **Memory Brain（主脑）** and SSH-connected **Satellites（卫星端）**: see the [中文主脑/卫星端完整部署手册](docs/MEMORY-BRAIN-GUIDE.md) and [Unified Agent Memory technical notes](codex/README.md).
+
 [![npm version](https://img.shields.io/npm/v/pi-memory?color=cb3837&logo=npm)](https://www.npmjs.com/package/pi-memory)
 [![npm downloads](https://img.shields.io/npm/dm/pi-memory?color=cb3837&logo=npm)](https://www.npmjs.com/package/pi-memory)
 [![license](https://img.shields.io/npm/l/pi-memory)](LICENSE)

@@ -42,8 +42,10 @@
 	"scripts": {
 		"postinstall": "node scripts/postinstall.cjs",
 		"build": "tsc -p tsconfig.json --noEmit",
+		"build:codex": "node codex/build.mjs",
+		"test:codex": "npm run build:codex && node --test codex/test/*.test.mjs",
 		"lint": "biome check .",
-		"test": "bun test test/unit.test.ts",
+		"test": "bun test test/unit.test.ts test/codex-core.test.ts",
 		"test:e2e": "npx tsx test/e2e.ts",
 		"test:eval": "bun test/eval-recall.ts"
 	},

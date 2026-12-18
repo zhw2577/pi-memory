@@ -1,0 +1,7 @@
+{
+	"name": "codex-memory",
+	"version": "0.1.0",
+	"description": "Share pi-memory Markdown and qmd search with Codex.",
+	"hooks": "./hooks/hooks.json",
+	"interface": { "displayName": "Codex Memory" }
+}

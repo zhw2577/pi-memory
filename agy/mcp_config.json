@@ -1,0 +1,18 @@
+{
+	"mcpServers": {
+		"agent-memory": {
+			"command": "node",
+			"args": [
+				"__AGY_PLUGIN_ROOT__/scripts/memory-mcp.mjs",
+				"--harness",
+				"agy"
+			],
+			"tools": {
+				"memory_search": { "eager": true },
+				"memory_write": { "eager": true },
+				"memory_read": { "eager": true },
+				"scratchpad": { "eager": true }
+			}
+		}
+	}
+}
