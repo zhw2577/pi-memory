@@ -209,15 +209,24 @@ bash remote/install-satellite.sh
 ## 七、升级与一键回滚
 
 ### 升级
-- **主脑（一条命令）**：`git pull` 后在仓库根目录运行
+- **主脑（一条命令，自动识别本机装了哪些 agent）**：`git pull` 后在仓库根目录运行
   ```bash
-  npm run deploy:brain              # 构建 + 部署全部
-  npm run deploy:brain -- --dry-run # 只打印计划，不改任何东西
-  npm run deploy:brain -- --skip-build --skip-codex   # 跳过某些步骤（另有 --skip-agy/--skip-pi/--skip-kit）
+  npm run deploy:brain                      # 构建 + 自检本机有哪些 agent + 只对检测到的 agent 做集成
+  npm run deploy:brain -- --dry-run         # 只检测并打印计划，不改任何东西
+  npm run deploy:brain -- --only codex,pi   # 只处理指定 agent（仍需检测到；加 --force 可强制）
+  npm run deploy:brain -- --skip-build --skip-kit --skip-pi   # 跳过某些步骤
   ```
-  脚本 [codex/deploy-brain.mjs](../codex/deploy-brain.mjs) 依次完成：构建；把 `agy/dist` 的**内容**同步进 Antigravity 插件目录（不会再出现嵌套 `dist/`，并按本机路径重新渲染 `mcp_config.json`）；**通过 Codex 自己的流程重装插件并只对我们自己的 `SessionStart` 钩子重新信任**（先备份 `config.toml`）；若装有 Pi 则同步 `index.ts`；把卫星端安装包暂存到固定目录；最后做校验（路径、实际 `session-start`、`agy plugin list`、钩子信任状态）。
+  脚本 [codex/deploy-brain.mjs](../codex/deploy-brain.mjs) 先检测（命令在 PATH 里，或它的配置目录存在），再逐个集成，某个 agent 失败不影响其它，最后汇总并用退出码反映结果：
+
+  | agent | 检测依据 | 集成动作 |
+  |---|---|---|
+  | Antigravity（`agy`） | `agy` 命令或 `~/.gemini` | 把 `agy/dist` 的**内容**同步进插件目录（不会再出现嵌套 `dist/`），按本机路径重新生成 `mcp_config.json`，实测 `session-start` 并检查 `agy plugin list` |
+  | Codex | `codex` 命令或 `~/.codex` | 先备份 `config.toml`；**通过 Codex 自己的流程**重装插件；把 `[mcp_servers.agent_memory]`、`[features]` 对齐到已部署的脚本（幂等，已正确则不改）；**只对我们自己的 `SessionStart` 钩子重新信任** |
+  | Pi | `pi` 命令或 `~/.pi/agent` | 若已装 `pi-memory` 包则同步 `index.ts`，并检查 Pi 的记忆目录是否就是共享目录；未装则提示先执行 `pi install npm:pi-memory`，不会擅自联网安装 |
+
+  另外还会把卫星端安装包暂存到固定目录供 Mac 通过 SSH 拉取。以后新增 agent，只要在脚本的 `AGENTS` 列表里加一项（`detect` + `integrate`）。
   > **不要手动把文件复制进 Codex 插件缓存**：Codex 会记录插件内容指纹，内容变了而钩子没重新信任，下个会话就会报 `plugin contents changed; hook approval required`。
-  机器相关的路径（Antigravity 插件目录、Pi 包路径、卫星端安装包暂存目录等）可在本机 `.env` 覆盖，见 [.env.example](../.env.example)。
+  机器相关的路径（Antigravity 插件目录、Pi 包路径、`AGY_BIN`/`CODEX_BIN`/`PI_BIN`、卫星端安装包暂存目录等）可在本机 `.env` 覆盖，见 [.env.example](../.env.example)。
 - **卫星端**：`git pull` → `bash remote/install-satellite.sh <memory-brain>`（会先自动备份旧配置到 `~/.agent-memory-remote/backups/`）。
 
 ### 卸载 / 回滚

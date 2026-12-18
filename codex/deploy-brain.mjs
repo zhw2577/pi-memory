@@ -1,19 +1,17 @@
 #!/usr/bin/env node
 /**
- * One-shot, repeatable deployment of a freshly built pi-memory onto THIS machine (the Memory Brain).
+ * Memory Brain integration: detect which agents exist on THIS machine and install/upgrade pi-memory for each.
  *
- *   npm run deploy:brain                 # build + deploy everything
- *   npm run deploy:brain -- --dry-run    # print the plan only
- *   npm run deploy:brain -- --skip-build --skip-codex
+ *   npm run deploy:brain                    # build, detect agents, integrate every agent found
+ *   npm run deploy:brain -- --dry-run       # detect + print the plan, change nothing
+ *   npm run deploy:brain -- --only codex,pi # restrict to some agents (still must be detected, add --force to override)
+ *   npm run deploy:brain -- --skip-build --skip-kit --skip-codex
  *
- * Steps (each can be skipped):
- *   1. build            npm run build:codex
- *   2. antigravity      sync agy/dist CONTENTS into the Antigravity plugin dir (never nests `dist/`)
- *   3. codex            reinstall the plugin through Codex itself, then re-trust ONLY our own SessionStart hook
- *                       (copying files into the Codex plugin cache without this makes Codex demand re-approval)
- *   4. pi               copy index.ts into the installed pi-memory package, if one exists
- *   5. satellite kit    stage remote/mac-ssh/dist for Satellites to pull over SSH
- *   6. verify           mcp_config path, live session-start, agy plugin list, Codex hook trust
+ * Agents (add a new one by appending to AGENTS):
+ *   agy    Antigravity  sync agy/dist contents into the plugin dir; render mcp_config.json for this machine
+ *   codex  Codex        reinstall plugin THROUGH Codex, point [mcp_servers.agent_memory] at it, re-trust our own hook
+ *   pi     Pi           sync index.ts into the installed pi-memory package; check Pi uses the shared memory dir
+ * Common steps: build, and staging the Satellite kit for SSH pull.
  *
  * Machine-local overrides live in the gitignored `.env` (see .env.example); nothing personal is hard-coded here.
  */
@@ -23,20 +21,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { parseOnlyList, upsertCodexLocalConfig } from "./deploy-lib.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const args = new Set(process.argv.slice(2));
-const dryRun = args.has("--dry-run");
-const skip = {
-	build: args.has("--skip-build"),
-	agy: args.has("--skip-agy"),
-	codex: args.has("--skip-codex"),
-	pi: args.has("--skip-pi"),
-	kit: args.has("--skip-kit"),
-};
-if (args.has("--help") || args.has("-h")) {
+const argv = process.argv.slice(2);
+const flags = new Set(argv);
+const dryRun = flags.has("--dry-run");
+const force = flags.has("--force");
+const only = parseOnlyList(argv);
+if (flags.has("--help") || flags.has("-h")) {
 	console.log(
-		"Usage: node codex/deploy-brain.mjs [--dry-run] [--skip-build] [--skip-agy] [--skip-codex] [--skip-pi] [--skip-kit]",
+		"Usage: node codex/deploy-brain.mjs [--dry-run] [--only agy,codex,pi] [--force] [--skip-build] [--skip-kit] [--skip-agy] [--skip-codex] [--skip-pi]",
 	);
 	process.exit(0);
 }
@@ -63,27 +58,30 @@ loadDotEnv(path.join(repoRoot, ".env"));
 const HOME = process.env.HOME || process.env.USERPROFILE || os.homedir();
 const agyDest = path.resolve(process.env.AGY_PLUGIN_DIR || path.join(HOME, ".gemini", "config", "plugins", "agent-memory"));
 const codexHome = path.resolve(process.env.CODEX_HOME || path.join(HOME, ".codex"));
-const piIndexDest = path.resolve(
-	process.env.PI_MEMORY_INDEX_DEST || path.join(HOME, ".pi", "agent", "npm", "node_modules", "pi-memory", "index.ts"),
-);
+const piAgentDir = path.resolve(path.join(HOME, ".pi", "agent"));
+const piIndexDest = path.resolve(process.env.PI_MEMORY_INDEX_DEST || path.join(piAgentDir, "npm", "node_modules", "pi-memory", "index.ts"));
 const kitStage = path.resolve(
 	process.env.AGENT_MEMORY_SATELLITE_STAGE ||
 		(process.platform === "win32"
 			? path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "codex-memory", "mac-ssh-client")
 			: path.join(HOME, ".local", "share", "codex-memory", "mac-ssh-client")),
 );
-const codexBin = process.env.CODEX_BIN || "codex";
+const brainMemoryDir = path.resolve(process.env.AGENT_MEMORY_DIR || process.env.CODEX_MEMORY_DIR || path.join(HOME, ".agent-memory"));
+const bins = { agy: process.env.AGY_BIN || "agy", codex: process.env.CODEX_BIN || "codex", pi: process.env.PI_BIN || "pi" };
 const PLUGIN_ID = "codex-memory@pi-memory-local";
 
-const results = [];
 const log = (msg) => console.log(msg);
-const step = (name, fn) => {
-	log(`\n== ${name}`);
-	return fn();
-};
-
 function run(cmd, cmdArgs, opts = {}) {
 	return spawnSync(cmd, cmdArgs, { encoding: "utf8", shell: process.platform === "win32", ...opts });
+}
+function binaryWorks(cmd) {
+	const r = run(cmd, ["--version"], { timeout: 15_000 });
+	return !r.error && r.status === 0;
+}
+function detect({ bin, dir }) {
+	if (binaryWorks(bin)) return { found: true, via: `${bin} on PATH` };
+	if (dir && fs.existsSync(dir)) return { found: true, via: `${dir} exists` };
+	return { found: false, via: "not found" };
 }
 
 /** Replace the CONTENTS of dest with the CONTENTS of src (dest itself may be locked as someone's cwd). */
@@ -101,14 +99,12 @@ function syncDirContents(src, dest) {
 	}
 }
 
-function renderAgyMcpConfig() {
-	const template = fs.readFileSync(path.join(repoRoot, "agy", "mcp_config.json"), "utf8");
-	return template.replace(/__AGY_PLUGIN_ROOT__/g, agyDest.replace(/\\/g, "/"));
+function requireBuilt(dir) {
+	if (!fs.existsSync(path.join(dir, "scripts", "memory-mcp.mjs"))) throw new Error(`${dir} is not built; run without --skip-build`);
 }
 
-async function codexHooks(env = process.env) {
-	const server = spawn(codexBin, ["app-server", "--stdio", "--enable", "hooks"], {
-		env,
+async function codexSession() {
+	const server = spawn(bins.codex, ["app-server", "--stdio", "--enable", "hooks"], {
 		stdio: ["pipe", "pipe", "pipe"],
 		shell: process.platform === "win32",
 	});
@@ -147,7 +143,7 @@ async function codexHooks(env = process.env) {
 }
 
 async function retrustOwnHook() {
-	const session = await codexHooks();
+	const session = await codexSession();
 	try {
 		const ours = await session.listOurs();
 		if (ours.length !== 1) throw new Error(`expected exactly 1 ${PLUGIN_ID} hook, found ${ours.length}; not touching trust`);
@@ -158,108 +154,181 @@ async function retrustOwnHook() {
 			value: { enabled: true, trusted_hash: hook.currentHash },
 			mergeStrategy: "replace",
 		});
-		const after = (await session.listOurs())[0];
-		return after?.trustStatus;
+		return (await session.listOurs())[0]?.trustStatus;
 	} finally {
 		session.close();
 	}
 }
 
-async function main() {
-	log(`pi-memory Memory Brain deploy${dryRun ? " (DRY RUN)" : ""}`);
-	log(`   repo            ${repoRoot}`);
-	log(`   antigravity dir ${agyDest}`);
-	log(`   codex home      ${codexHome}`);
-	log(`   pi index        ${piIndexDest}`);
-	log(`   satellite kit   ${kitStage}`);
-
-	if (!skip.build) {
-		step("1. build (npm run build:codex)", () => {
-			if (dryRun) return log("   would run: npm run build:codex");
-			const r = run("npm", ["run", "build:codex"], { cwd: repoRoot, env: { ...process.env, AGY_PLUGIN_DIR: agyDest }, stdio: "inherit" });
-			if (r.status !== 0) throw new Error("npm run build:codex failed");
-		});
-		results.push("build");
-	}
-
-	if (!skip.agy) {
-		step("2. Antigravity plugin", () => {
+const AGENTS = [
+	{
+		id: "agy",
+		label: "Antigravity",
+		detect: () => detect({ bin: bins.agy, dir: path.join(HOME, ".gemini") }),
+		async integrate() {
 			const src = path.join(repoRoot, "agy", "dist");
-			if (!fs.existsSync(path.join(src, "scripts", "memory-mcp.mjs"))) throw new Error(`${src} is not built; run without --skip-build`);
-			if (dryRun) return log(`   would sync ${src}/* -> ${agyDest}`);
+			requireBuilt(src);
+			if (dryRun) return { status: "planned", note: `sync ${src}/* -> ${agyDest}` };
 			syncDirContents(src, agyDest);
-			fs.writeFileSync(path.join(agyDest, "mcp_config.json"), renderAgyMcpConfig(), "utf8");
+			const template = fs.readFileSync(path.join(repoRoot, "agy", "mcp_config.json"), "utf8");
+			fs.writeFileSync(path.join(agyDest, "mcp_config.json"), template.replace(/__AGY_PLUGIN_ROOT__/g, agyDest.replace(/\\/g, "/")), "utf8");
 			if (fs.existsSync(path.join(agyDest, "dist"))) throw new Error("nested dist/ detected in plugin dir");
-			log("   synced; mcp_config.json rendered for this machine");
-		});
-		results.push("antigravity");
-	}
-
-	if (!skip.codex) {
-		await (async () => {
-			log("\n== 3. Codex plugin + hook trust");
-			const src = path.join(repoRoot, "codex", "dist");
-			if (!fs.existsSync(path.join(src, "scripts", "memory-mcp.mjs"))) throw new Error(`${src} is not built; run without --skip-build`);
-			if (dryRun) return log(`   would back up config.toml, run '${codexBin} plugin add ${PLUGIN_ID}', then re-trust the ${PLUGIN_ID} SessionStart hook`);
+			const mcp = fs.readFileSync(path.join(agyDest, "mcp_config.json"), "utf8");
+			if (mcp.includes("__AGY_PLUGIN_ROOT__")) throw new Error("mcp_config.json still has the placeholder");
+			const live = run(process.execPath, [path.join(agyDest, "scripts", "session-start.mjs"), "--format", "pi", "--remote"], { shell: false });
+			const parsed = JSON.parse((live.stdout || "").trim() || "{}");
+			if (live.status !== 0 || !parsed.ok) throw new Error(`live session-start check failed: ${(live.stderr || "").trim()}`);
+			const listed = run(bins.agy, ["plugin", "list"]);
+			const enabled = listed.status === 0 ? (/agent-memory \(enabled/.test(listed.stdout) ? "agent-memory enabled" : "agent-memory NOT reported enabled") : "agy CLI not runnable, enable state unchecked";
+			return { status: "integrated", note: `session-start OK (${String(parsed.context || "").length} chars); ${enabled}` };
+		},
+	},
+	{
+		id: "codex",
+		label: "Codex",
+		detect: () => detect({ bin: bins.codex, dir: codexHome }),
+		async integrate() {
+			requireBuilt(path.join(repoRoot, "codex", "dist"));
+			const cacheScript = path.join(codexHome, "plugins", "cache", "pi-memory-local", "codex-memory", "0.1.0", "scripts", "memory-mcp.mjs");
+			if (dryRun) return { status: "planned", note: `plugin add ${PLUGIN_ID}; point [mcp_servers.agent_memory] at ${cacheScript}; re-trust own SessionStart hook` };
+			if (!binaryWorks(bins.codex)) throw new Error(`'${bins.codex}' CLI is not runnable; install Codex CLI or set CODEX_BIN`);
 			const cfg = path.join(codexHome, "config.toml");
 			if (fs.existsSync(cfg)) {
 				const bak = `${cfg}.before-deploy-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
 				fs.copyFileSync(cfg, bak);
 				log(`   backed up config.toml -> ${bak}`);
+				// keep only the 5 most recent deploy backups
+				const olds = fs.readdirSync(codexHome).filter((f) => f.startsWith("config.toml.before-deploy-") && f.endsWith(".bak")).sort();
+				for (const f of olds.slice(0, Math.max(0, olds.length - 5))) fs.rmSync(path.join(codexHome, f), { force: true });
 			}
-			let add = run(codexBin, ["plugin", "add", PLUGIN_ID, "--json"]);
+			let add = run(bins.codex, ["plugin", "add", PLUGIN_ID, "--json"]);
 			if (add.status !== 0) {
 				log("   plugin add failed; registering the local marketplace once and retrying");
-				const mk = run(codexBin, ["plugin", "marketplace", "add", repoRoot, "--json"]);
+				const mk = run(bins.codex, ["plugin", "marketplace", "add", repoRoot, "--json"]);
 				if (mk.status !== 0) throw new Error(`codex plugin marketplace add failed: ${(mk.stderr || mk.stdout || "").trim()}`);
-				add = run(codexBin, ["plugin", "add", PLUGIN_ID, "--json"]);
+				add = run(bins.codex, ["plugin", "add", PLUGIN_ID, "--json"]);
 			}
 			if (add.status !== 0) throw new Error(`codex plugin add failed: ${(add.stderr || add.stdout || "").trim()}`);
-			log("   plugin reinstalled through Codex");
-			const status = await retrustOwnHook();
-			if (status !== "trusted") throw new Error(`hook trustStatus is '${status}', expected 'trusted'`);
-			log("   SessionStart hook trusted");
-		})();
-		results.push("codex");
-	}
-
-	if (!skip.pi) {
-		step("4. Pi index.ts", () => {
-			if (!fs.existsSync(path.dirname(piIndexDest))) return log(`   skipped: ${path.dirname(piIndexDest)} does not exist (Pi package not installed here)`);
-			if (dryRun) return log(`   would copy index.ts -> ${piIndexDest}`);
+			if (!fs.existsSync(cacheScript)) throw new Error(`plugin cache missing after install: ${cacheScript}`);
+			const current = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : "";
+			const upsert = upsertCodexLocalConfig(current, cacheScript);
+			if (upsert.changed) {
+				fs.mkdirSync(codexHome, { recursive: true });
+				fs.writeFileSync(cfg, upsert.toml, "utf8");
+				log("   config.toml: [mcp_servers.agent_memory] / [features] updated");
+			}
+			const trust = await retrustOwnHook();
+			if (trust !== "trusted") throw new Error(`hook trustStatus is '${trust}', expected 'trusted'`);
+			return { status: "integrated", note: `plugin reinstalled via Codex, MCP ${upsert.changed ? "updated" : "already correct"}, hook trusted` };
+		},
+	},
+	{
+		id: "pi",
+		label: "Pi",
+		detect: () => detect({ bin: bins.pi, dir: piAgentDir }),
+		async integrate() {
+			const pkgDir = path.dirname(piIndexDest);
+			if (!fs.existsSync(pkgDir)) {
+				return { status: "needs-action", note: `Pi is present but the pi-memory package is not installed (${pkgDir}). Run 'pi install npm:pi-memory', then re-run this script.` };
+			}
+			if (dryRun) return { status: "planned", note: `copy index.ts -> ${piIndexDest}; check Pi memory dir` };
 			fs.copyFileSync(path.join(repoRoot, "index.ts"), piIndexDest);
-			log("   copied");
-			results.push("pi");
-		});
-	}
+			const piDir = path.resolve(process.env.PI_MEMORY_DIR || path.join(piAgentDir, "memory"));
+			const real = (p) => {
+				try {
+					return fs.realpathSync(p).toLowerCase();
+				} catch {
+					return null;
+				}
+			};
+			const a = real(piDir);
+			const b = real(brainMemoryDir);
+			if (a && b && a === b) return { status: "integrated", note: "index.ts synced; Pi uses the shared memory dir" };
+			return {
+				status: "needs-action",
+				note: `index.ts synced, but Pi's memory dir (${piDir}) is not the shared one (${brainMemoryDir}). Set PI_MEMORY_DIR to the shared dir (or link ${piDir} to it) so Pi shares the same files.`,
+			};
+		},
+	},
+];
 
-	if (!skip.kit) {
-		step("5. Satellite kit", () => {
-			const src = path.join(repoRoot, "remote", "mac-ssh", "dist");
-			if (!fs.existsSync(path.join(src, "setup-mac-hosts.mjs"))) throw new Error(`${src} is not built; run without --skip-build`);
-			if (dryRun) return log(`   would sync ${src}/* -> ${kitStage}`);
-			syncDirContents(src, kitStage);
-			log("   staged");
-		});
-		results.push("satellite-kit");
-	}
+async function main() {
+	log(`pi-memory Memory Brain deploy${dryRun ? " (DRY RUN)" : ""}`);
+	log(`   repo            ${repoRoot}`);
+	log(`   shared memory   ${brainMemoryDir}`);
+	log(`   satellite kit   ${kitStage}`);
 
-	step("6. verify", () => {
-		if (dryRun) return log("   (skipped in dry run)");
-		if (!skip.agy) {
-			const mcp = fs.readFileSync(path.join(agyDest, "mcp_config.json"), "utf8");
-			if (mcp.includes("__AGY_PLUGIN_ROOT__")) throw new Error("mcp_config.json still has the placeholder");
-			if (!mcp.includes(agyDest.replace(/\\/g, "/"))) throw new Error("mcp_config.json does not point at the deployed plugin dir");
-			const live = run(process.execPath, [path.join(agyDest, "scripts", "session-start.mjs"), "--format", "pi", "--remote"], { shell: false });
-			const parsed = JSON.parse((live.stdout || "").trim() || "{}");
-			if (live.status !== 0 || !parsed.ok) throw new Error(`live session-start check failed: ${(live.stderr || "").trim()}`);
-			log(`   session-start OK (${String(parsed.context || "").length} chars of context)`);
-			const listed = run("agy", ["plugin", "list"]);
-			if (listed.status === 0) log(`   agy: ${/agent-memory \(enabled/.test(listed.stdout) ? "agent-memory enabled" : "agent-memory NOT reported enabled"}`);
-		}
+	log("\n== agent detection");
+	const plan = AGENTS.map((a) => {
+		const skipped = flags.has(`--skip-${a.id}`) || (only && !only.includes(a.id));
+		const d = a.detect();
+		const run_ = !skipped && (d.found || force);
+		return { agent: a, detected: d, skipped, run: run_ };
 	});
+	for (const p of plan) {
+		const state = p.skipped ? "skipped by flag" : p.detected.found ? `detected (${p.detected.via})` : force ? "not detected, forced" : "not detected";
+		log(`   ${p.agent.label.padEnd(12)} ${state}`);
+	}
+	if (only) {
+		const unknown = only.filter((id) => !AGENTS.some((a) => a.id === id));
+		if (unknown.length) throw new Error(`unknown agent(s) in --only: ${unknown.join(", ")} (known: ${AGENTS.map((a) => a.id).join(", ")})`);
+	}
 
-	log(`\nDONE: ${results.join(", ") || "nothing"}${dryRun ? " (dry run, nothing changed)" : ""}`);
+	const outcome = [];
+	const toRun = plan.filter((p) => p.run);
+	const needsBuild = !flags.has("--skip-build") && (toRun.length > 0 || !flags.has("--skip-kit"));
+	if (needsBuild) {
+		log("\n== build (npm run build:codex)");
+		if (dryRun) log("   would run: npm run build:codex");
+		else {
+			const r = run("npm", ["run", "build:codex"], { cwd: repoRoot, env: { ...process.env, AGY_PLUGIN_DIR: agyDest }, stdio: "inherit" });
+			if (r.status !== 0) throw new Error("npm run build:codex failed");
+		}
+	}
+
+	for (const p of plan) {
+		if (!p.run) {
+			outcome.push({ id: p.agent.label, status: p.skipped ? "skipped" : "not-detected", note: "" });
+			continue;
+		}
+		log(`\n== ${p.agent.label}`);
+		try {
+			const r = await p.agent.integrate();
+			log(`   ${r.status}: ${r.note}`);
+			outcome.push({ id: p.agent.label, ...r });
+		} catch (err) {
+			const note = err instanceof Error ? err.message : String(err);
+			log(`   FAILED: ${note}`);
+			outcome.push({ id: p.agent.label, status: "failed", note });
+		}
+	}
+
+	if (!flags.has("--skip-kit")) {
+		log("\n== Satellite kit");
+		try {
+			const src = path.join(repoRoot, "remote", "mac-ssh", "dist");
+			if (!dryRun) requireKit(src);
+			if (dryRun) log(`   would sync ${src}/* -> ${kitStage}`);
+			else {
+				syncDirContents(src, kitStage);
+				log("   staged");
+			}
+			outcome.push({ id: "Satellite kit", status: dryRun ? "planned" : "staged", note: kitStage });
+		} catch (err) {
+			outcome.push({ id: "Satellite kit", status: "failed", note: err instanceof Error ? err.message : String(err) });
+		}
+	}
+
+	log("\n== summary");
+	for (const o of outcome) log(`   ${o.id.padEnd(14)} ${o.status}${o.note ? ` - ${o.note}` : ""}`);
+	const failed = outcome.filter((o) => o.status === "failed");
+	const needs = outcome.filter((o) => o.status === "needs-action");
+	log(`\n${failed.length ? "DEPLOY FINISHED WITH FAILURES" : needs.length ? "DONE (some manual action needed)" : "DONE"}${dryRun ? " (dry run, nothing changed)" : ""}`);
+	if (failed.length) process.exit(1);
+}
+
+function requireKit(src) {
+	if (!fs.existsSync(path.join(src, "setup-mac-hosts.mjs"))) throw new Error(`${src} is not built; run without --skip-build`);
 }
 
 main().catch((err) => {
