@@ -220,6 +220,66 @@ test("setup-mac-hosts installs and cleanly uninstalls Antigravity, Codex, and Pi
 	assert.ok(restoredPi.packages.includes("npm:pi-memory"));
 });
 
+test("uninstall still restores npm:pi-memory after a re-install and when the receipt flag was lost", () => {
+	const codexDir = path.join(fakeHome, ".codex");
+	const piAgentDir = path.join(fakeHome, ".pi", "agent");
+	fs.mkdirSync(codexDir, { recursive: true });
+	fs.mkdirSync(piAgentDir, { recursive: true });
+	fs.writeFileSync(path.join(codexDir, "config.toml"), 'model = "gpt-5"\n', "utf8");
+	const settingsPath = path.join(piAgentDir, "settings.json");
+	fs.writeFileSync(settingsPath, JSON.stringify({ packages: ["npm:pi-mcp-adapter", "npm:pi-memory"] }, null, 2), "utf8");
+
+	const env = {
+		...process.env,
+		HOME: fakeHome,
+		USERPROFILE: fakeHome,
+		PATH: "",
+		AGENT_MEMORY_REMOTE_HOME: remoteHome,
+		AGENT_MEMORY_DIR: memoryDir,
+		PI_MEMORY_QMD_UPDATE: "off",
+	};
+	const install = () =>
+		spawnSync(
+			process.execPath,
+			[
+				path.join(macDistDir, "setup-mac-hosts.mjs"),
+				"install",
+				"--ssh-target",
+				"memory-brain",
+				"--remote-scripts-dir",
+				scriptsDir,
+				"--ssh-bin",
+				sshShimPath,
+			],
+			{ env, encoding: "utf8", timeout: 30_000 },
+		);
+	const uninstall = () =>
+		spawnSync(process.execPath, [path.join(macDistDir, "setup-mac-hosts.mjs"), "uninstall"], {
+			env,
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+	const packages = () => JSON.parse(fs.readFileSync(settingsPath, "utf8")).packages;
+
+	// First install strips npm:pi-memory; the second install finds nothing to strip and used to overwrite the receipt flag.
+	assert.equal(install().status, 0);
+	assert.deepEqual(packages(), ["npm:pi-mcp-adapter"]);
+	assert.equal(install().status, 0);
+	const receiptPath = path.join(remoteHome, "install-receipt.json");
+	assert.equal(JSON.parse(fs.readFileSync(receiptPath, "utf8")).removedLocalPiMemory, true);
+	assert.equal(uninstall().status, 0);
+	assert.ok(packages().includes("npm:pi-memory"), "npm:pi-memory must be restored after install -> install -> uninstall");
+
+	// Receipts already overwritten by the old behaviour (flag=false) are recovered from the earliest settings backup.
+	assert.equal(install().status, 0);
+	assert.deepEqual(packages(), ["npm:pi-mcp-adapter"]);
+	const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+	receipt.removedLocalPiMemory = false;
+	fs.writeFileSync(receiptPath, JSON.stringify(receipt, null, 2), "utf8");
+	assert.equal(uninstall().status, 0);
+	assert.ok(packages().includes("npm:pi-memory"), "npm:pi-memory must be restored from the settings backup");
+});
+
 test("source installer loads .env target, auto-detects Brain scripts over SSH, and build expands AGY template without mutating source", () => {
 	// 1. Checked-in agy/mcp_config.json stays generic; built agy/dist/mcp_config.json expands __AGY_PLUGIN_ROOT__
 	const agyTemplate = fs.readFileSync(path.join(agyRootDir, "mcp_config.json"), "utf8");

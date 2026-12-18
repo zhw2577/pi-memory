@@ -140,6 +140,42 @@ function findExecutable(name) {
 	return null;
 }
 
+async function verifyRemoteMcpWithRetry(sshBin, sshTarget, remoteScriptsDir) {
+	try {
+		await verifyRemoteMcp(sshBin, sshTarget, remoteScriptsDir);
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		// A Memory Brain that just finished a write may be busy with background qmd work; retry timeouts once.
+		if (!/timed out|ETIMEDOUT/i.test(msg)) throw err;
+		console.log(`      ! ${msg}; retrying once...`);
+		await verifyRemoteMcp(sshBin, sshTarget, remoteScriptsDir);
+	}
+}
+
+function readJsonIfExists(filePath) {
+	try {
+		return fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, "utf8")) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** True when any earlier install backed up a settings.json that still listed npm:pi-memory. */
+function earlierBackupHadLocalPiMemory() {
+	const backupsRoot = path.join(REMOTE_HOME, "backups");
+	let stamps = [];
+	try {
+		stamps = fs.readdirSync(backupsRoot).sort();
+	} catch {
+		return false;
+	}
+	for (const stamp of stamps) {
+		const saved = readJsonIfExists(path.join(backupsRoot, stamp, "pi-settings.json.bak"));
+		if (Array.isArray(saved?.packages) && saved.packages.includes("npm:pi-memory")) return true;
+	}
+	return false;
+}
+
 async function verifyRemoteMcp(sshBin, sshTarget, remoteScriptsDir) {
 	console.log(`[1/4] Verifying SSH transport to Memory Brain (${sshTarget})...`);
 	const snap = spawnSync(
@@ -154,7 +190,7 @@ async function verifyRemoteMcp(sshBin, sshTarget, remoteScriptsDir) {
 			sshTarget,
 			`node ${remoteScriptsDir}/session-start.mjs --format pi --remote`,
 		],
-		{ encoding: "utf8", timeout: 12_000 },
+		{ encoding: "utf8", timeout: 20_000 },
 	);
 	if (snap.error || snap.status !== 0) {
 		throw new Error(
@@ -193,7 +229,7 @@ async function verifyRemoteMcp(sshBin, sshTarget, remoteScriptsDir) {
 			if (err) reject(err);
 			else resolve(val);
 		};
-		const timer = setTimeout(() => finish(new Error("MCP handshake over SSH timed out after 15s")), 15_000);
+		const timer = setTimeout(() => finish(new Error("MCP handshake over SSH timed out after 30s")), 30_000);
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (c) => {
 			stderr += c;
@@ -447,7 +483,7 @@ async function runInstall(opts) {
 	validateSafeToken("remote scripts dir", opts.remoteScriptsDir, /^[A-Za-z0-9._:/-]+$/);
 
 	if (!opts.skipVerify) {
-		await verifyRemoteMcp(sshBin, opts.sshTarget, opts.remoteScriptsDir);
+		await verifyRemoteMcpWithRetry(sshBin, opts.sshTarget, opts.remoteScriptsDir);
 	} else {
 		console.log("[1/4] Skipping live SSH check (--skip-verify).");
 	}
@@ -508,6 +544,9 @@ async function runInstall(opts) {
 	const skillContent = fs.readFileSync(skillSrc, "utf8");
 	writeLfFile(path.join(REMOTE_HOME, "SKILL.md"), skillContent);
 
+	// Keep the "we removed npm:pi-memory" fact across re-installs so uninstall can still restore it.
+	const previousReceipt = readJsonIfExists(path.join(REMOTE_HOME, "install-receipt.json"));
+
 	const receipt = {
 		installedAt: new Date().toISOString(),
 		sshTarget: opts.sshTarget,
@@ -518,7 +557,7 @@ async function runInstall(opts) {
 		codexCachePluginDir: path.join(HOME, ".codex", "plugins", "cache", "pi-memory-local", "codex-memory", "0.1.0"),
 		piExtensionFile: path.join(HOME, ".pi", "agent", "extensions", "agent-memory-ssh.ts"),
 		piSettingsFile: path.join(HOME, ".pi", "agent", "settings.json"),
-		removedLocalPiMemory: false,
+		removedLocalPiMemory: Boolean(previousReceipt?.removedLocalPiMemory),
 	};
 
 	// --- [2/4] Antigravity (agy CLI & Satellite local Orca workspaces) ---
@@ -749,14 +788,16 @@ function runUninstall() {
 		console.log(`✓ Removed Pi remote extension: ${piExt}`);
 	}
 
-	if (receipt?.removedLocalPiMemory && receipt?.piSettingsFile && fs.existsSync(receipt.piSettingsFile)) {
+	const piSettingsPath = receipt?.piSettingsFile || path.join(HOME, ".pi", "agent", "settings.json");
+	const shouldRestorePiMemory = Boolean(receipt?.removedLocalPiMemory) || earlierBackupHadLocalPiMemory();
+	if (shouldRestorePiMemory && fs.existsSync(piSettingsPath)) {
 		try {
-			const parsed = JSON.parse(fs.readFileSync(receipt.piSettingsFile, "utf8"));
+			const parsed = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
 			parsed.packages = Array.isArray(parsed.packages) ? parsed.packages : [];
 			if (!parsed.packages.includes("npm:pi-memory")) {
 				parsed.packages.push("npm:pi-memory");
-				writeLfFile(receipt.piSettingsFile, `${JSON.stringify(parsed, null, 2)}\n`);
-				console.log(`✓ Restored npm:pi-memory in ${receipt.piSettingsFile}`);
+				writeLfFile(piSettingsPath, `${JSON.stringify(parsed, null, 2)}\n`);
+				console.log(`✓ Restored npm:pi-memory in ${piSettingsPath}`);
 			}
 		} catch {}
 	}
