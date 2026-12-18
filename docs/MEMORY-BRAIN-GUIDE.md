@@ -209,7 +209,15 @@ bash remote/install-satellite.sh
 ## 七、升级与一键回滚
 
 ### 升级
-- **主脑**：`git pull` → `npm run build:codex` → 重新同步 `agy/dist/` 与 `codex/dist/` 到宿主插件目录；若 `index.ts` 有更新，同步到 Pi 的 `pi-memory` 扩展目录。
+- **主脑（一条命令）**：`git pull` 后在仓库根目录运行
+  ```bash
+  npm run deploy:brain              # 构建 + 部署全部
+  npm run deploy:brain -- --dry-run # 只打印计划，不改任何东西
+  npm run deploy:brain -- --skip-build --skip-codex   # 跳过某些步骤（另有 --skip-agy/--skip-pi/--skip-kit）
+  ```
+  脚本 [codex/deploy-brain.mjs](../codex/deploy-brain.mjs) 依次完成：构建；把 `agy/dist` 的**内容**同步进 Antigravity 插件目录（不会再出现嵌套 `dist/`，并按本机路径重新渲染 `mcp_config.json`）；**通过 Codex 自己的流程重装插件并只对我们自己的 `SessionStart` 钩子重新信任**（先备份 `config.toml`）；若装有 Pi 则同步 `index.ts`；把卫星端安装包暂存到固定目录；最后做校验（路径、实际 `session-start`、`agy plugin list`、钩子信任状态）。
+  > **不要手动把文件复制进 Codex 插件缓存**：Codex 会记录插件内容指纹，内容变了而钩子没重新信任，下个会话就会报 `plugin contents changed; hook approval required`。
+  机器相关的路径（Antigravity 插件目录、Pi 包路径、卫星端安装包暂存目录等）可在本机 `.env` 覆盖，见 [.env.example](../.env.example)。
 - **卫星端**：`git pull` → `bash remote/install-satellite.sh <memory-brain>`（会先自动备份旧配置到 `~/.agent-memory-remote/backups/`）。
 
 ### 卸载 / 回滚

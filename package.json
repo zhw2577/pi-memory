@@ -43,6 +43,7 @@
 		"postinstall": "node scripts/postinstall.cjs",
 		"build": "tsc -p tsconfig.json --noEmit",
 		"build:codex": "node codex/build.mjs",
+		"deploy:brain": "node codex/deploy-brain.mjs",
 		"test:codex": "npm run build:codex && node --test codex/test/*.test.mjs",
 		"lint": "biome check .",
 		"test": "bun test test/unit.test.ts test/codex-core.test.ts",
